@@ -35,22 +35,13 @@ def webfinger_limits(profile=DEFAULT_PROFILE):
     """Return the caps that a document reviewed under this profile must obey."""
     if profile not in PROFILES:
         raise ValueError(ERROR)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "max_links": entry["max_links"],
         "max_aliases": entry["max_aliases"],
         "rels": sorted(RELS),
     }
-
-
-def _text(value, low, high):
-    text = str(value)
-    if not low <= len(text) <= high:
-        raise ValueError(ERROR)
-    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in text):
-        raise ValueError(ERROR)
-    return text
 
 
 def parse_jrd(document):
@@ -66,9 +57,11 @@ def parse_jrd(document):
         raw = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(ERROR) from exc
-    if not isinstance(raw, dict) or not {"subject", "links"} <= set(raw):
+    if not isinstance(raw, dict) or "subject" not in raw or "links" not in raw:
         raise ValueError(ERROR)
-    subject = str(raw["subject"])
+    subject = raw["subject"]
+    if not isinstance(subject, str) or not subject.startswith("acct:"):
+        raise ValueError(ERROR)
     aliases = raw.get("aliases", [])
     if not isinstance(aliases, list) or len(aliases) > MAX_ALIASES:
         raise ValueError(ERROR)
@@ -84,34 +77,32 @@ def parse_jrd(document):
         if not isinstance(item["rel"], str) or not isinstance(item["href"], str):
             raise ValueError(ERROR)
         media = item.get("type")
-        if media is not None and not isinstance(media, str):
+        if "type" in item and not isinstance(media, str):
             raise ValueError(ERROR)
         clean.append({"rel": item["rel"], "href": item["href"], "type": media})
-    return {"subject": subject, "aliases": [str(alias) for alias in aliases], "links": clean}
+    return {"subject": subject, "aliases": list(aliases), "links": clean}
 
 
 def _href(value):
+    """Canonicalize an https target: lowercase host, drop default port."""
     text = str(value)
     if not text.startswith("https://"):
         raise ValueError(ERROR)
     rest = text[len("https://") :]
-    host, _, path = rest.partition("/")
+    host, separator, path = rest.partition("/")
+    if host.endswith(":443"):
+        host = host[: -len(":443")]
     host = host.lower()
     if not host or "@" in host or " " in host:
         raise ValueError(ERROR)
-    return "https://" + host + ("/" + path if path else "")
+    return "https://" + host + ("/" + path if separator else "")
 
 
 def _subject_text(value):
+    """Fold the local part and the domain to lowercase."""
     text = str(value)
-    if not text.startswith("acct:"):
-        raise ValueError(ERROR)
-    body = text[len("acct:") :]
-    if body.count("@") != 1:
-        raise ValueError(ERROR)
-    local, domain = body.split("@")
-    if not local or not domain:
-        raise ValueError(ERROR)
+    body = text[len("acct:") :] if text.startswith("acct:") else text
+    local, _, domain = body.rpartition("@")
     return "acct:" + local.casefold() + "@" + domain.lower()
 
 
@@ -121,6 +112,7 @@ def link_digest(link):
         {
             "rel": str(link["rel"]),
             "href": str(link["href"]),
+            "type": str(link.get("type") or ""),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -133,11 +125,22 @@ def canonical_jrd(record):
     subject = _subject_text(record["subject"])
     aliases = sorted({_href(alias) for alias in record["aliases"]})
     links = [
-        {"rel": str(item["rel"]), "href": _href(item["href"]), "type": str(item.get("type") or "")}
+        {
+            "rel": str(item["rel"]),
+            "href": _href(item["href"]),
+            "type": str(item.get("type") or ""),
+        }
         for item in record["links"]
     ]
     links.sort(key=lambda item: (item["rel"], item["href"], item["type"]))
-    return {"subject": subject, "aliases": aliases, "links": links}
+    folded = []
+    for item in links:
+        if folded and folded[-1]["rel"] == item["rel"] and folded[-1]["href"] == item["href"]:
+            if folded[-1]["type"] != item["type"]:
+                raise ValueError(ERROR)
+            continue
+        folded.append(item)
+    return {"subject": subject, "aliases": aliases, "links": folded}
 
 
 def check_link(link, profile=DEFAULT_PROFILE):
@@ -145,10 +148,11 @@ def check_link(link, profile=DEFAULT_PROFILE):
     webfinger_limits(profile)
     if link["rel"] not in RELS:
         raise ValueError(ERROR)
+    href = _href(link["href"])
     media = link.get("type") or ""
     if media and "/" not in media:
         raise ValueError(ERROR)
-    return {"profile": profile, "rel": link["rel"], "href": link["href"], "type": media}
+    return {"profile": profile, "rel": link["rel"], "href": href, "type": media}
 
 
 def merge_jrd(current, incoming):
@@ -156,14 +160,16 @@ def merge_jrd(current, incoming):
     if _subject_text(current["subject"]) != _subject_text(incoming["subject"]):
         raise ValueError(ERROR)
     aliases = sorted(set(current["aliases"]) | set(incoming["aliases"]))
-    key = lambda item: (item["rel"], item["href"])
-    table = {key(link): link for link in current["links"]}
+    table = {}
+    for link in current["links"]:
+        table[(link["rel"], link["href"])] = link
     for link in incoming["links"]:
-        table.setdefault(key(link), link)
+        table[(link["rel"], link["href"])] = link
+    links = sorted(table.values(), key=lambda item: (item["rel"], item["href"], item["type"]))
     return {
         "subject": _subject_text(incoming["subject"]),
         "aliases": aliases,
-        "links": list(table.values()),
+        "links": links,
     }
 
 
@@ -171,7 +177,7 @@ def resolve_link(record, rel):
     """Look up the first link with an exact relation."""
     wanted = str(rel)
     for link in record["links"]:
-        if link["rel"].startswith(wanted):
+        if link["rel"] == wanted:
             return link
     raise KeyError(wanted)
 
@@ -203,8 +209,8 @@ def assess_jrd(document, profile=DEFAULT_PROFILE):
     result["stage"] = "subject"
     attempted.append("subject")
     body = record["subject"][len("acct:") :]
-    local, domain = body.split("@")
-    if "." not in domain or not local or ":" in domain:
+    local, _, domain = body.partition("@")
+    if not local or not domain or "." not in domain or ":" in domain:
         result.update(reason="bad_subject", stages=list(attempted))
         return result
     result["stage"] = "links"
@@ -217,7 +223,7 @@ def assess_jrd(document, profile=DEFAULT_PROFILE):
         return result
     result["stage"] = "policy"
     attempted.append("policy")
-    if len(record["links"]) >= caps["max_links"]:
+    if len(record["links"]) > caps["max_links"]:
         result.update(reason="too_many_links", stages=list(attempted))
         return result
     if len(record["aliases"]) > caps["max_aliases"]:
